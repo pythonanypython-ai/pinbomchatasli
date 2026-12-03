@@ -861,7 +861,7 @@ fun ChatConversationScreen(
             .fillMaxSize()
             .background(colors.background)
             .keyboardAwareHeight(ime, WindowInsets.navigationBars),
-    ) {
+    ) root@ {
         /* ── Header ── */
         Column(Modifier.fillMaxWidth().background(colors.background)) {
             Row(
@@ -1027,7 +1027,7 @@ fun ChatConversationScreen(
                 )
             }
 
-            AnimatedVisibility(
+            this@root.AnimatedVisibility(
                 visible = !atBottom && visibleMessages.isNotEmpty() && searchQuery.isBlank(),
                 enter = if (reduce) EnterTransition.None else fadeIn(tween(120)) + scaleIn(initialScale = 0.8f),
                 exit = if (reduce) ExitTransition.None else fadeOut(tween(90)) + scaleOut(targetScale = 0.8f),
@@ -1061,7 +1061,7 @@ fun ChatConversationScreen(
                 }
             }
 
-            AnimatedVisibility(
+            this@root.AnimatedVisibility(
                 visible = showFloatingDay && floatingDay != null && searchQuery.isBlank() && !atBottom,
                 enter = if (reduce) EnterTransition.None else fadeIn(tween(120)),
                 exit = if (reduce) ExitTransition.None else fadeOut(tween(220)),
