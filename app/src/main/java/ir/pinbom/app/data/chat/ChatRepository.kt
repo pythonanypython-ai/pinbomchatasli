@@ -2,11 +2,16 @@ package ir.pinbom.app.data.chat
 
 import ir.pinbom.app.data.remote.ApiClient
 import ir.pinbom.app.data.remote.SearchUserPage
+import ir.pinbom.app.data.local.ChatConversationCacheEntity
+import ir.pinbom.app.data.local.ChatMessageCacheEntity
+import ir.pinbom.app.data.local.LocalDb
 import java.io.File
 import java.util.UUID
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import javax.inject.Inject
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import javax.inject.Singleton
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -17,7 +22,45 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.asRequestBody
 
 @Singleton
-class ChatRepository @Inject constructor(private val api: ApiClient) {
+class ChatRepository @Inject constructor(private val api: ApiClient, private val db: LocalDb) {
+    suspend fun cachedConversations(): List<ChatConversation> = db.chatCache().conversations().mapNotNull { payload ->
+        runCatching { api.json.decodeFromString<ChatConversation>(payload) }.getOrNull()
+    }
+
+    suspend fun cacheConversations(items: List<ChatConversation>) {
+        // The inbox endpoint returns the complete recent conversation list.
+        db.chatCache().clearConversations()
+        if (items.isEmpty()) return
+        val now = System.currentTimeMillis()
+        db.chatCache().upsertConversations(items.map { item ->
+            ChatConversationCacheEntity(item.id, api.json.encodeToString(ChatConversation.serializer(), item), now)
+        })
+    }
+
+    suspend fun cachedMessages(conversationId: String): List<ChatMessage> =
+        db.chatCache().messages(conversationId).mapNotNull { payload ->
+            runCatching { api.json.decodeFromString<ChatMessage>(payload) }.getOrNull()
+        }
+
+    suspend fun cacheMessages(conversationId: String, items: List<ChatMessage>) {
+        if (items.isEmpty()) return
+        val now = System.currentTimeMillis()
+        db.chatCache().upsertMessages(items.filter { it.id.isNotBlank() && !it.id.startsWith("local:") }.map { item ->
+            ChatMessageCacheEntity(
+                conversationId = conversationId,
+                messageId = item.id,
+                createdAt = item.created_at,
+                payload = api.json.encodeToString(ChatMessage.serializer(), item),
+                cachedAt = now,
+            )
+        })
+        db.chatCache().trimMessages(conversationId)
+    }
+
+    suspend fun removeCachedMessage(conversationId: String, messageId: String) {
+        db.chatCache().deleteMessage(conversationId, messageId)
+    }
+
     suspend fun openRealtime(listener: WebSocketListener): WebSocket = api.openChatRealtime(listener)
 
     fun decodeRealtimeEvent(payload: String): ChatRealtimeEvent = api.decode(payload)

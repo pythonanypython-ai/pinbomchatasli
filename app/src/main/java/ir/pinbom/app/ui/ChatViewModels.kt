@@ -23,6 +23,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -41,15 +43,30 @@ class ChatInboxViewModel @Inject constructor(private val repository: ChatReposit
     private var realtimeJob: Job? = null
     private var realtimeSocket: WebSocket? = null
     private var reloadJob: Job? = null
+    private val loadMutex = Mutex()
 
     fun load() = viewModelScope.launch { loadNow() }
 
-    private suspend fun loadNow() {
+    private suspend fun loadNow() = loadMutex.withLock {
+        // Paint the last inbox immediately; the network response updates it in place.
+        if (_items.value.isEmpty()) {
+            runCatching { repository.cachedConversations() }
+                .onSuccess { cached -> if (cached.isNotEmpty()) _items.value = cached }
+        }
         _loading.value = true
-        runCatching { repository.conversations() }
-            .onSuccess { _items.value = it.items; _error.value = "" }
-            .onFailure { _error.value = it.message.orEmpty() }
-        _loading.value = false
+        try {
+            val page = repository.conversations()
+            _items.value = page.items
+            repository.cacheConversations(page.items)
+            _error.value = ""
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            // Keep cached rows visible while offline or while the server is waking up.
+            _error.value = error.message.orEmpty()
+        } finally {
+            _loading.value = false
+        }
     }
 
     private fun scheduleLoad() {
@@ -64,13 +81,15 @@ class ChatInboxViewModel @Inject constructor(private val repository: ChatReposit
         if (realtimeJob?.isActive == true) return
         realtimeJob = viewModelScope.launch {
             var retryMs = 1_000L
+            var connectedBefore = false
             while (isActive) {
                 val disconnected = CompletableDeferred<Unit>()
                 try {
                     realtimeSocket = repository.openRealtime(object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
                             retryMs = 1_000L
-                            scheduleLoad()
+                            if (connectedBefore) scheduleLoad()
+                            connectedBefore = true
                         }
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -157,37 +176,54 @@ class ChatConversationViewModel @Inject constructor(private val repository: Chat
     val replyTo = _replyTo.asStateFlow()
 
     private var nextCursor = ""
+    private val refreshMutex = Mutex()
     private var realtimeJob: Job? = null
     private var realtimeSocket: WebSocket? = null
     private var typingResetJob: Job? = null
     private var lastTypingSentAt = 0L
     private var realtimeConversationId = ""
 
-    suspend fun refresh(conversationId: String) {
-        runCatching { repository.messages(conversationId) }
-            .onSuccess { page ->
-                _peer.value = page.peer.takeIf { it.id > 0L || it.username.isNotBlank() }
-                val existing = _messages.value
-                // A reconnect refreshes the latest page without discarding older
-                // pages the user has already loaded or an optimistic pending send.
-                val serverClientIds = page.items.mapNotNullTo(HashSet()) { it.client_message_id.ifBlank { null } }
-                _messages.value = (existing.filterNot { old ->
-                    page.items.any { it.id == old.id } ||
-                        (old.id.startsWith("local:") && old.send_state == CHAT_SEND_PENDING && old.client_message_id in serverClientIds)
-                } + page.items)
-                    .distinctBy { it.id }
-                    .sortedByMessageTime()
-                // If we had only the newest page loaded, a full refresh may
-                // now reveal that older history exists (for example, after a
-                // busy conversation grows past the page size).
-                if (nextCursor.isBlank() && existing.size <= page.items.size) nextCursor = page.next_cursor
-                _typing.value = page.typing_users.isNotEmpty()
-                page.items.lastOrNull()?.let { last ->
-                    runCatching { repository.markRead(conversationId, last.id) }
+    suspend fun refresh(conversationId: String) = refreshMutex.withLock {
+        // Offline-first: Room is local and fast, so it is rendered before REST starts.
+        if (_messages.value.isEmpty()) {
+            runCatching { repository.cachedMessages(conversationId) }
+                .onSuccess { cached ->
+                    if (cached.isNotEmpty()) _messages.value = cached
                 }
-                _error.value = ""
+        }
+        try {
+            val page = repository.messages(conversationId)
+            _peer.value = page.peer.takeIf { it.id > 0L || it.username.isNotBlank() }
+            val existing = _messages.value
+            val pageIds = page.items.mapTo(HashSet()) { it.id }
+            val serverClientIds = page.items.mapNotNullTo(HashSet()) { it.client_message_id.ifBlank { null } }
+            _messages.value = (existing.filterNot { old ->
+                old.id in pageIds ||
+                    (old.id.startsWith("local:") && old.send_state == CHAT_SEND_PENDING && old.client_message_id in serverClientIds)
+            } + page.items)
+                .distinctBy { it.id }
+                .sortedByMessageTime()
+            // Anchor pagination to the oldest locally cached server message,
+            // not merely the oldest row in the latest REST page. This prevents
+            // re-downloading hundreds of messages already present in Room.
+            nextCursor = if (page.next_cursor.isBlank()) "" else {
+                _messages.value.firstOrNull { !it.id.startsWith("local:") }
+                    ?.let { "${it.created_at}|${it.id}" }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: page.next_cursor
             }
-            .onFailure { _error.value = it.message.orEmpty() }
+            repository.cacheMessages(conversationId, page.items)
+            _typing.value = page.typing_users.isNotEmpty()
+            page.items.lastOrNull()?.let { last ->
+                viewModelScope.launch { runCatching { repository.markRead(conversationId, last.id) } }
+            }
+            _error.value = ""
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            // Keep the locally cached timeline; only surface the network failure.
+            _error.value = error.message.orEmpty()
+        }
     }
 
     /** Load an older page when the reader reaches the top of the timeline. */
@@ -196,11 +232,19 @@ class ChatConversationViewModel @Inject constructor(private val repository: Chat
         _loadingOlder.value = true
         return try {
             val page = repository.messages(conversationId, nextCursor)
-            nextCursor = page.next_cursor
+            repository.cacheMessages(conversationId, page.items)
             val existing = _messages.value.mapTo(HashSet()) { it.id }
             val older = page.items.filterNot { it.id in existing }
             if (older.isNotEmpty()) _messages.value = (older + _messages.value).sortedByMessageTime()
+            nextCursor = if (page.next_cursor.isBlank()) "" else {
+                _messages.value.firstOrNull { !it.id.startsWith("local:") }
+                    ?.let { "${it.created_at}|${it.id}" }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: page.next_cursor
+            }
             older.size
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Throwable) {
             _error.value = error.message.orEmpty()
             0
@@ -300,6 +344,9 @@ class ChatConversationViewModel @Inject constructor(private val repository: Chat
         _messages.value = (_messages.value.filterNot {
             it.id == message.id || (message.client_message_id.isNotBlank() && it.client_message_id == message.client_message_id)
         } + message).sortedByMessageTime()
+        if (message.conversation_id.isNotBlank() && !message.id.startsWith("local:")) {
+            viewModelScope.launch { runCatching { repository.cacheMessages(message.conversation_id, listOf(message)) } }
+        }
     }
 
     private fun removeMessage(messageId: String) {
@@ -308,6 +355,10 @@ class ChatConversationViewModel @Inject constructor(private val repository: Chat
             if (message.reply_to == messageId) {
                 message.copy(reply_preview = message.reply_preview?.copy(body = "این پیام حذف شده است", deleted = true))
             } else message
+        }
+        val conversationId = realtimeConversationId
+        if (conversationId.isNotBlank()) {
+            viewModelScope.launch { runCatching { repository.removeCachedMessage(conversationId, messageId) } }
         }
     }
 

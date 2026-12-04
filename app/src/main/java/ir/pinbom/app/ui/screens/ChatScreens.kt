@@ -83,7 +83,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
@@ -125,6 +125,7 @@ import ir.pinbom.app.ui.theme.PinBomText
 import ir.pinbom.app.ui.theme.PinBomTheme
 import ir.pinbom.app.ui.theme.pinbomClick
 import ir.pinbom.app.ui.theme.reduceMotion
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -154,6 +155,7 @@ fun ChatInboxScreen(
     val people by vm.people.collectAsStateWithLifecycle()
     val loading by vm.loading.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
     var searchOpen by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
     var searchFailed by remember { mutableStateOf(false) }
@@ -161,12 +163,18 @@ fun ChatInboxScreen(
     val scope = rememberCoroutineScope()
 
 
-    LaunchedEffect(Unit) {
-        vm.load()
-        vm.startRealtime()
-    }
-    DisposableEffect(Unit) {
-        onDispose { vm.stopRealtime() }
+    // Tie sockets to the visible screen, not merely to the composable's lifetime.
+    // Android may keep a destination composed while the app is backgrounded.
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.load()
+            vm.startRealtime()
+            try {
+                awaitCancellation()
+            } finally {
+                vm.stopRealtime()
+            }
+        }
     }
     LaunchedEffect(search) {
         delay(320)
@@ -630,20 +638,18 @@ fun ChatConversationScreen(
     fun isMine(message: ChatMessage) = message.sender.username.isNotBlank() &&
         message.sender.username.equals(session.username, ignoreCase = true)
 
-    LaunchedEffect(conversationId) {
-        vm.startRealtime(conversationId)
-        vm.refresh(conversationId)
-    }
-    DisposableEffect(conversationId) { onDispose { vm.stopRealtime() } }
-    DisposableEffect(lifecycleOwner, conversationId) {
-        var firstResume = true
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                if (firstResume) firstResume = false else scope.launch { vm.refresh(conversationId) }
+    // Re-open realtime on every foreground return, then reconcile from REST.
+    // Stopping while backgrounded avoids a stale half-open socket and long backoff.
+    LaunchedEffect(lifecycleOwner, conversationId) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.startRealtime(conversationId)
+            vm.refresh(conversationId)
+            try {
+                awaitCancellation()
+            } finally {
+                vm.stopRealtime()
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     DisposableEffect(Unit) { onDispose { recorder.cancel() } }
     DisposableEffect(conversationId) { onDispose { ChatDraftStore.put(conversationId, draft) } }

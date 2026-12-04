@@ -36,9 +36,9 @@ class ApiClient @Inject constructor(private val session: SessionManager) {
         .build()
 
     suspend fun openChatRealtime(listener: WebSocketListener): WebSocket {
-        // This authenticated request also runs the existing refresh-token path
-        // before we copy the access token into the WebSocket handshake.
-        request("GET", "chats/")
+        // Validate/refresh the session through the lightweight profile route;
+        // fetching the entire inbox here duplicated the screen's own load.
+        request("GET", "users/me")
         session.load()
         val token = session.accessToken?.takeIf { it.isNotBlank() }
             ?: throw IOException("Sign in to connect to chat updates.")
